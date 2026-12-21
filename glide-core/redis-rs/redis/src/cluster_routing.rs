@@ -511,6 +511,13 @@ pub(crate) fn combine_and_sort_array_results(
     Ok(Value::Array(results))
 }
 
+/// Whether `pattern` matches keyspace or keyevent notification channels
+/// (`__keyspace@...` / `__keyevent@...`). The server publishes these only on the node
+/// that owns the key, so in a cluster such a pattern has to be subscribed on every primary.
+pub fn is_node_local_pattern(pattern: &[u8]) -> bool {
+    pattern.starts_with(b"__keyspace@") || pattern.starts_with(b"__keyevent@")
+}
+
 fn get_route(is_readonly: bool, key: &[u8]) -> Route {
     let slot = get_slot(key);
     if is_readonly {
@@ -1039,6 +1046,21 @@ impl RoutingInfo {
                     SlotAddr::ReplicaOptional,
                 )),
             ));
+        }
+
+        // Keyspace notifications are node-local, so a pattern for them goes to every primary
+        if cmd.eq_ignore_ascii_case(b"PSUBSCRIBE") && {
+            let mut node_local = false;
+            r.visit_args_from(1, &mut |pattern| {
+                node_local = is_node_local_pattern(pattern);
+                !node_local
+            });
+            node_local
+        } {
+            return Some(RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::AllMasters,
+                None,
+            )));
         }
 
         match base_routing(cmd) {
@@ -2294,6 +2316,62 @@ mod tests_routing {
             }),
             "expected={expected:?}\nrouting={routing:?}"
         );
+    }
+
+    #[test]
+    fn test_psubscribe_keyspace_pattern_routes_to_all_primaries() {
+        // Keyspace events are node-local, so a keyspace pattern must be subscribed on every primary.
+        for pattern in ["__keyspace@0__:app:*", "__keyevent@0__:expired"] {
+            let mut cmd = cmd("PSUBSCRIBE");
+            cmd.arg(pattern);
+            let routing = RoutingInfo::for_routable(&cmd);
+            assert!(
+                matches!(
+                    routing,
+                    Some(RoutingInfo::MultiNode((
+                        MultipleNodeRoutingInfo::AllMasters,
+                        _
+                    )))
+                ),
+                "pattern={pattern} routing={routing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_non_keyspace_subscriptions_keep_slot_routing() {
+        // Ordinary patterns and exact/sharded channels, even named like keyspace channels,
+        // are still routed by slot
+        for (command, channel) in [
+            ("PSUBSCRIBE", "news.*"),
+            ("PSUBSCRIBE", "app:__keyspace@0__:*"),
+            ("SUBSCRIBE", "__keyspace@0__:app:1"),
+            ("SSUBSCRIBE", "__keyevent@0__:expired"),
+        ] {
+            let mut cmd = cmd(command);
+            cmd.arg(channel);
+            let routing = RoutingInfo::for_routable(&cmd);
+            assert!(
+                matches!(
+                    routing,
+                    Some(RoutingInfo::SingleNode(
+                        SingleNodeRoutingInfo::SpecificNode(_)
+                    ))
+                ),
+                "{command} {channel} routing={routing:?}"
+            );
+        }
+
+        // One keyspace pattern among others sends the command to every primary
+        let mut cmd = cmd("PSUBSCRIBE");
+        cmd.arg("news.*").arg("__keyspace@0__:app:*");
+        assert!(matches!(
+            RoutingInfo::for_routable(&cmd),
+            Some(RoutingInfo::MultiNode((
+                MultipleNodeRoutingInfo::AllMasters,
+                None
+            )))
+        ));
     }
 
     #[test]

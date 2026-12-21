@@ -262,6 +262,11 @@ public interface PubSubBaseCommands {
      * <p>This command updates the client's internal desired subscription state and waits for server
      * confirmation.
      *
+     * <p>Keyspace notifications are published only on the node that owns the key. On a cluster
+     * client, a keyspace or keyevent pattern ({@code __keyspace@...} or {@code __keyevent@...}) is
+     * subscribed on every primary and kept there across topology changes. Other patterns are
+     * subscribed on one node.
+     *
      * @param patterns A set of glob patterns to subscribe to
      * @param timeoutMs Maximum time in milliseconds to wait for subscription confirmation. A value of
      *     0 blocks indefinitely until confirmation.

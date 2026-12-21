@@ -10936,6 +10936,11 @@ export class BaseClient {
      * Subscribes the client to the specified patterns (blocking).
      * Waits for subscription confirmation or until timeout.
      *
+     * Keyspace notifications are published only on the node that owns the key. On a cluster
+     * client, a keyspace or keyevent pattern (`__keyspace@...` or `__keyevent@...`) is subscribed
+     * on every primary and kept there across topology changes. Other patterns are subscribed on
+     * one node.
+     *
      * @see {@link https://valkey.io/commands/psubscribe/|valkey.io} for details.
      *
      * @param patterns - An array of glob-style patterns to subscribe to.

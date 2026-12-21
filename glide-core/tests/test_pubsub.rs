@@ -808,3 +808,134 @@ fn test_concurrent_blocking_subscribes_with_many_held_channels() {
         );
     });
 }
+
+/// Subscribed addresses holding `pattern`.
+fn pattern_holders(setup: &PubSubTestSetup, pattern: &[u8]) -> HashSet<String> {
+    setup
+        .get_subscriptions_by_address()
+        .into_iter()
+        .filter(|(_, subs)| {
+            subs.get(&PubSubSubscriptionKind::Pattern)
+                .is_some_and(|patterns| patterns.contains(pattern))
+        })
+        .map(|(addr, _)| addr)
+        .collect()
+}
+
+/// `PUBSUB NUMPAT` on every primary of `topology`.
+async fn numpat_per_primary(
+    setup: &mut PubSubTestSetup,
+    topology: &ClusterTopology,
+) -> Vec<(String, i64)> {
+    let mut counts = Vec::new();
+    for primary in &topology.primary_nodes {
+        let routing = redis::cluster_routing::RoutingInfo::SingleNode(
+            redis::cluster_routing::SingleNodeRoutingInfo::ByAddress {
+                host: primary.host.clone(),
+                port: primary.port,
+            },
+        );
+        let numpat = setup
+            .connection
+            .route_command(redis::cmd("PUBSUB").arg("NUMPAT"), routing)
+            .await
+            .expect("PUBSUB NUMPAT failed");
+        let numpat: i64 = redis::from_owned_redis_value(numpat).expect("NUMPAT is an integer");
+        counts.push((format!("{}:{}", primary.host, primary.port), numpat));
+    }
+    counts
+}
+
+/// Wait until `pattern` is held on exactly the primaries of the current topology.
+async fn wait_for_pattern_on_primaries(
+    setup: &mut PubSubTestSetup,
+    pattern: &[u8],
+) -> (ClusterTopology, HashSet<String>) {
+    let start = std::time::Instant::now();
+    loop {
+        let topology = ClusterTopology::from_connection(&mut setup.connection).await;
+        let primaries: HashSet<String> = topology
+            .primary_nodes
+            .iter()
+            .map(|p| format!("{}:{}", p.host, p.port))
+            .collect();
+        let holders = pattern_holders(setup, pattern);
+        if holders == primaries || start.elapsed() > MOVE_TIMEOUT {
+            return (topology, holders);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Keyspace notifications are published only on the node that owns the key, so a keyspace
+/// pattern is subscribed on every primary, and moves with the primaries on a failover.
+/// Ordinary patterns stay on one node.
+#[rstest]
+#[serial_test::serial]
+#[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+fn test_keyspace_pattern_is_subscribed_on_every_primary_across_failover() {
+    block_on_all(async {
+        let cluster = RedisCluster::new(false, &None, Some(3), Some(1));
+        let addresses = cluster.get_server_addresses();
+        let mut setup = PubSubTestSetup::new(&addresses).await;
+
+        skip_if_version_below!(setup, "7.0.0");
+
+        let keyspace = b"__keyspace@0__:app:*".to_vec();
+        let ordinary = b"news.*".to_vec();
+        let patterns = HashSet::from([keyspace.clone(), ordinary.clone()]);
+        setup
+            .synchronizer
+            .add_desired_subscriptions(patterns.clone(), PubSubSubscriptionKind::Pattern);
+        setup
+            .synchronizer
+            .wait_for_sync(
+                RESUBSCRIPTION_TIMEOUT.as_millis() as u64,
+                None,
+                Some(patterns),
+                None,
+            )
+            .await
+            .expect("Patterns should be subscribed");
+
+        let (topology, holders) = wait_for_pattern_on_primaries(&mut setup, &keyspace).await;
+        assert_eq!(topology.primary_nodes.len(), 3);
+        assert_eq!(holders.len(), 3, "Keyspace pattern on every primary");
+        assert_eq!(
+            pattern_holders(&setup, &ordinary).len(),
+            1,
+            "An ordinary pattern stays on one node"
+        );
+        for (primary, numpat) in numpat_per_primary(&mut setup, &topology).await {
+            assert!(numpat >= 1, "PUBSUB NUMPAT on {primary} is {numpat}");
+        }
+
+        let primary = topology
+            .find_primary_with_replica()
+            .expect("A primary with a replica")
+            .clone();
+        let replica = topology.find_replicas_of(&primary.node_id)[0].clone();
+        assert!(trigger_failover(&mut setup.connection, &replica).await);
+        assert!(
+            wait_for_node_to_become_primary(
+                &mut setup.connection,
+                &replica.node_id,
+                Duration::from_secs(30),
+            )
+            .await,
+            "Replica should become primary after failover"
+        );
+
+        let (topology, holders) = wait_for_pattern_on_primaries(&mut setup, &keyspace).await;
+        let old_primary = format!("{}:{}", primary.host, primary.port);
+        let new_primary = format!("{}:{}", replica.host, replica.port);
+        assert!(
+            holders.contains(&new_primary) && !holders.contains(&old_primary),
+            "Keyspace pattern should move to the promoted node, held on {holders:?}"
+        );
+        assert_eq!(holders.len(), 3, "Keyspace pattern on every primary");
+        for (primary, numpat) in numpat_per_primary(&mut setup, &topology).await {
+            assert!(numpat >= 1, "PUBSUB NUMPAT on {primary} is {numpat}");
+        }
+    });
+}
