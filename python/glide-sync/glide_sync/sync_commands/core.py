@@ -8158,6 +8158,12 @@ class CoreCommands(Protocol):
         This command updates the client's internal desired subscription state and waits
         for server confirmation.
 
+        Note:
+            Keyspace notifications are published only on the node that owns the key. On a
+            cluster client, a keyspace or keyevent pattern (``__keyspace@...`` or
+            ``__keyevent@...``) is subscribed on every primary and kept there across
+            topology changes. Other patterns are subscribed on one node.
+
         Args:
             patterns: A set of patterns to subscribe to.
             timeout_ms: Maximum time in milliseconds to wait for server confirmation.

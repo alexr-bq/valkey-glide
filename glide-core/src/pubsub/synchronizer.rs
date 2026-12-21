@@ -8,7 +8,7 @@ use once_cell::sync::OnceCell;
 use redis::{
     Cmd, ErrorKind, PubSubChannelOrPattern, PubSubSubscriptionInfo, PubSubSubscriptionKind,
     PubSubSynchronizer, RedisError, RedisResult, SlotMap, Value, cluster_routing::Routable,
-    cluster_routing::SingleNodeRoutingInfo,
+    cluster_routing::SingleNodeRoutingInfo, cluster_routing::is_node_local_pattern,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -82,6 +82,10 @@ struct SubscriptionState {
     held: HeldIndex,
     /// Channels that are desired but not held, or held but not desired. No empty sets.
     out_of_sync: PubSubSubscriptionInfo,
+    /// Cluster primary addresses (sorted) from the last topology refresh. Empty until the
+    /// first refresh and on standalone clients. A node-local (keyspace) pattern counts as
+    /// held only when every one of them holds it.
+    primaries: Vec<String>,
 }
 
 impl SubscriptionState {
@@ -92,6 +96,7 @@ impl SubscriptionState {
             by_address: HashMap::new(),
             held: HashMap::new(),
             out_of_sync: PubSubSubscriptionInfo::new(),
+            primaries: Vec::new(),
         };
         state.out_of_sync = state.full_out_of_sync();
         state
@@ -107,12 +112,64 @@ impl SubscriptionState {
             .is_some_and(|h| h.contains_key(channel))
     }
 
+    /// Whether `channel` is a keyspace/keyevent pattern that has to be held on every primary.
+    fn is_node_local(&self, kind: PubSubSubscriptionKind, channel: &[u8]) -> bool {
+        kind == PubSubSubscriptionKind::Pattern
+            && !self.primaries.is_empty()
+            && is_node_local_pattern(channel)
+    }
+
+    /// Whether `channel` is held everywhere it has to be: on every primary for a
+    /// node-local pattern, on any node otherwise.
+    fn is_fully_held(&self, kind: PubSubSubscriptionKind, channel: &[u8]) -> bool {
+        if !self.is_node_local(kind, channel) {
+            return self.is_held(kind, channel);
+        }
+        let holders = self.holders(kind, channel);
+        self.primaries
+            .iter()
+            .all(|primary| holders.binary_search(primary).is_ok())
+    }
+
+    /// Desired channels must be fully held; undesired ones must not be held anywhere.
+    fn is_synced(&self, kind: PubSubSubscriptionKind, channel: &[u8]) -> bool {
+        if self.is_desired(kind, channel) {
+            self.is_fully_held(kind, channel)
+        } else {
+            !self.is_held(kind, channel)
+        }
+    }
+
+    /// Record the current primaries; returns whether they changed. Node-local patterns
+    /// are re-checked, so one a new primary lacks goes out of sync and is resubscribed.
+    fn set_primaries(&mut self, mut primaries: Vec<String>) -> bool {
+        primaries.sort();
+        if primaries == self.primaries {
+            return false;
+        }
+        self.primaries = primaries;
+        let kind = PubSubSubscriptionKind::Pattern;
+        let patterns: HashSet<PubSubChannelOrPattern> = self
+            .desired
+            .get(&kind)
+            .into_iter()
+            .flatten()
+            .chain(self.held.get(&kind).into_iter().flat_map(|h| h.keys()))
+            .filter(|p| is_node_local_pattern(p))
+            .cloned()
+            .collect();
+        for pattern in &patterns {
+            self.refresh(kind, pattern);
+        }
+        true
+    }
+
     /// Re-derive `out_of_sync` membership for one channel after it changed.
     fn refresh(&mut self, kind: PubSubSubscriptionKind, channel: &[u8]) {
         if !self.kinds.contains(&kind) {
             return;
         }
-        if self.is_desired(kind, channel) != self.is_held(kind, channel) {
+        if !self.is_synced(kind, channel) {
             let set = self.out_of_sync.entry(kind).or_default();
             if !set.contains(channel) {
                 set.insert(channel.to_vec());
@@ -255,9 +312,7 @@ impl SubscriptionState {
             return self.desired.get(&kind).is_none_or(|d| d.is_empty())
                 && !self.held.contains_key(&kind);
         }
-        channels
-            .iter()
-            .all(|ch| self.is_desired(kind, ch) == self.is_held(kind, ch))
+        channels.iter().all(|ch| self.is_synced(kind, ch))
     }
 
     /// Aggregated current subscriptions (not by address), one entry per reconciled kind.
@@ -316,7 +371,7 @@ impl SubscriptionState {
                 .get(kind)
                 .into_iter()
                 .flatten()
-                .filter(|ch| !self.is_held(*kind, ch))
+                .filter(|ch| !self.is_fully_held(*kind, ch))
                 .cloned()
                 .collect();
             channels.extend(
@@ -401,7 +456,7 @@ impl SubscriptionState {
                 .get(kind)
                 .into_iter()
                 .flatten()
-                .filter(|ch| !self.is_held(*kind, ch));
+                .filter(|ch| !self.is_fully_held(*kind, ch));
             let undesired = self
                 .held
                 .get(kind)
@@ -630,8 +685,20 @@ impl GlidePubSubSynchronizer {
         }
 
         for (kind, channels) in diff.to_subscribe {
-            self.execute_subscription_change(channels, kind, true, None)
-                .await;
+            if kind == PubSubSubscriptionKind::Pattern {
+                // Node-local patterns are routed to every primary; send them on their own
+                // so ordinary patterns stay on the one node that owns their slot
+                let (node_local, others): (HashSet<_>, HashSet<_>) = channels
+                    .into_iter()
+                    .partition(|pattern| is_node_local_pattern(pattern));
+                self.execute_subscription_change(node_local, kind, true, None)
+                    .await;
+                self.execute_subscription_change(others, kind, true, None)
+                    .await;
+            } else {
+                self.execute_subscription_change(channels, kind, true, None)
+                    .await;
+            }
         }
 
         for (addr, subs_by_kind) in diff.to_unsubscribe_by_address {
@@ -924,6 +991,114 @@ impl GlidePubSubSynchronizer {
         self.state.read().expect(LOCK_ERR).by_address.clone()
     }
 
+    /// Align the subscription state with a new topology: `new_addresses` are all its
+    /// nodes and `slot_primary` gives the primary that owns a slot.
+    fn apply_topology(
+        &self,
+        new_addresses: HashSet<String>,
+        primaries: HashSet<String>,
+        slot_primary: impl Fn(u16) -> Option<Arc<String>>,
+    ) {
+        let mut modified = false;
+
+        {
+            let mut state = self.state.write().expect(LOCK_ERR);
+            let mut pending = self.pending_unsubscribes.write().expect(LOCK_ERR);
+
+            // Helper to queue an unsubscribe
+            let mut queue_unsubscribe =
+                |addr: &str,
+                 kind: PubSubSubscriptionKind,
+                 channels: HashSet<PubSubChannelOrPattern>| {
+                    if channels.is_empty() {
+                        return;
+                    }
+                    log_debug(
+                        "pubsub_synchronizer",
+                        format!(
+                            "Slot migration detected, queueing unsubscribe for {} {:?} channels from {}",
+                            channels.len(),
+                            kind,
+                            addr
+                        ),
+                    );
+                    pending
+                        .entry(addr.to_string())
+                        .or_default()
+                        .entry(kind)
+                        .or_default()
+                        .extend(channels);
+                };
+
+            // Collect addresses to remove entirely (node no longer exists)
+            let addresses_to_remove: Vec<String> = state
+                .by_address
+                .keys()
+                .filter(|addr| !new_addresses.contains(*addr))
+                .cloned()
+                .collect();
+
+            // Queue unsubscribes for removed addresses
+            for addr in &addresses_to_remove {
+                if let Some(addr_subs) = state.remove_address(addr) {
+                    for (kind, channels) in addr_subs {
+                        if !channels.is_empty() {
+                            queue_unsubscribe(addr, kind, channels);
+                            modified = true;
+                        }
+                    }
+                }
+            }
+
+            // Check for slot migrations on remaining addresses
+            let mut migrated: Vec<(
+                String,
+                PubSubSubscriptionKind,
+                HashSet<PubSubChannelOrPattern>,
+            )> = Vec::new();
+            for (addr, addr_subs) in &state.by_address {
+                for (kind, channels) in addr_subs {
+                    let migrated_channels: HashSet<PubSubChannelOrPattern> = channels
+                        .iter()
+                        .filter(|channel| {
+                            // Node-local patterns belong on every primary and nowhere else
+                            if *kind == PubSubSubscriptionKind::Pattern
+                                && is_node_local_pattern(channel)
+                            {
+                                return !primaries.contains(addr);
+                            }
+                            let slot = redis::cluster_topology::get_slot(channel);
+                            // Moved to a different node, or the slot has no owner
+                            slot_primary(slot).is_none_or(|primary| primary.as_str() != addr)
+                        })
+                        .cloned()
+                        .collect();
+                    if !migrated_channels.is_empty() {
+                        migrated.push((addr.clone(), *kind, migrated_channels));
+                    }
+                }
+            }
+
+            // Queue unsubscribes for migrated channels from their old address
+            for (addr, kind, channels) in migrated {
+                for channel in &channels {
+                    state.remove_current(&addr, kind, channel);
+                }
+                queue_unsubscribe(&addr, kind, channels);
+                modified = true;
+            }
+
+            // A new or promoted primary lacks the node-local patterns until resubscribed
+            if state.set_primaries(primaries.into_iter().collect()) {
+                modified = true;
+            }
+        }
+
+        if modified {
+            self.trigger_reconciliation();
+        }
+    }
+
     /// Run a synchronous operation with a timeout
     async fn run_sync_with_timeout<T, F>(&self, f: F) -> RedisResult<T>
     where
@@ -1012,17 +1187,17 @@ impl PubSubSynchronizer for GlidePubSubSynchronizer {
     ) {
         let mut state = self.state.write().expect(LOCK_ERR);
 
-        // For sharded subscriptions, only remove from the specific address.
-        // Sharded subscriptions are slot-deterministic - an unsubscribe from Node A
-        // doesn't invalidate a valid subscription on Node B (the new slot owner).
-        if subscription_type == PubSubSubscriptionKind::Sharded {
-            for channel in &channels {
+        for channel in &channels {
+            // Sharded subscriptions are slot-deterministic, and node-local patterns are
+            // held on every primary: an unsubscribe from Node A doesn't invalidate a
+            // valid subscription on Node B, so only remove from the specific address.
+            if subscription_type == PubSubSubscriptionKind::Sharded
+                || state.is_node_local(subscription_type, channel)
+            {
                 state.remove_current(&address, subscription_type, channel);
-            }
-        } else {
-            // For regular subscriptions (Exact/Pattern), remove from ALL addresses.
-            // These are not slot-bound, and the server's unsubscribe is authoritative.
-            for channel in &channels {
+            } else {
+                // For other subscriptions (Exact/Pattern), remove from ALL addresses.
+                // These are not slot-bound, and the server's unsubscribe is authoritative.
                 let holders = state.holders(subscription_type, channel).to_vec();
                 for addr in holders {
                     state.remove_current(&addr, subscription_type, channel);
@@ -1059,96 +1234,17 @@ impl PubSubSynchronizer for GlidePubSubSynchronizer {
             .iter()
             .map(|arc| arc.to_string())
             .collect();
+        let primaries: HashSet<String> = new_slot_map
+            .addresses_for_all_primaries()
+            .iter()
+            .map(|arc| arc.to_string())
+            .collect();
 
-        let mut modified = false;
-
-        {
-            let mut state = self.state.write().expect(LOCK_ERR);
-            let mut pending = self.pending_unsubscribes.write().expect(LOCK_ERR);
-
-            // Helper to queue an unsubscribe
-            let mut queue_unsubscribe =
-                |addr: &str,
-                 kind: PubSubSubscriptionKind,
-                 channels: HashSet<PubSubChannelOrPattern>| {
-                    if channels.is_empty() {
-                        return;
-                    }
-                    log_debug(
-                        "pubsub_synchronizer",
-                        format!(
-                            "Slot migration detected, queueing unsubscribe for {} {:?} channels from {}",
-                            channels.len(),
-                            kind,
-                            addr
-                        ),
-                    );
-                    pending
-                        .entry(addr.to_string())
-                        .or_default()
-                        .entry(kind)
-                        .or_default()
-                        .extend(channels);
-                };
-
-            // Collect addresses to remove entirely (node no longer exists)
-            let addresses_to_remove: Vec<String> = state
-                .by_address
-                .keys()
-                .filter(|addr| !new_addresses.contains(*addr))
-                .cloned()
-                .collect();
-
-            // Queue unsubscribes for removed addresses
-            for addr in &addresses_to_remove {
-                if let Some(addr_subs) = state.remove_address(addr) {
-                    for (kind, channels) in addr_subs {
-                        if !channels.is_empty() {
-                            queue_unsubscribe(addr, kind, channels);
-                            modified = true;
-                        }
-                    }
-                }
-            }
-
-            // Check for slot migrations on remaining addresses
-            let mut migrated: Vec<(
-                String,
-                PubSubSubscriptionKind,
-                HashSet<PubSubChannelOrPattern>,
-            )> = Vec::new();
-            for (addr, addr_subs) in &state.by_address {
-                for (kind, channels) in addr_subs {
-                    let migrated_channels: HashSet<PubSubChannelOrPattern> = channels
-                        .iter()
-                        .filter(|channel| {
-                            let slot = redis::cluster_topology::get_slot(channel);
-                            // Moved to a different node, or the slot has no owner
-                            new_slot_map
-                                .shard_addrs_for_slot(slot)
-                                .is_none_or(|shard_addrs| shard_addrs.primary().as_str() != addr)
-                        })
-                        .cloned()
-                        .collect();
-                    if !migrated_channels.is_empty() {
-                        migrated.push((addr.clone(), *kind, migrated_channels));
-                    }
-                }
-            }
-
-            // Queue unsubscribes for migrated channels from their old address
-            for (addr, kind, channels) in migrated {
-                for channel in &channels {
-                    state.remove_current(&addr, kind, channel);
-                }
-                queue_unsubscribe(&addr, kind, channels);
-                modified = true;
-            }
-        }
-
-        if modified {
-            self.trigger_reconciliation();
-        }
+        self.apply_topology(new_addresses, primaries, |slot| {
+            new_slot_map
+                .shard_addrs_for_slot(slot)
+                .map(|shard_addrs| shard_addrs.primary())
+        });
     }
 
     fn get_subscription_state(&self) -> (PubSubSubscriptionInfo, PubSubSubscriptionInfo) {
@@ -1371,7 +1467,7 @@ mod tests {
         assert_eq!(diff.is_synchronized, state.out_of_sync.is_empty());
         for (kind, channels) in &diff.to_subscribe {
             for channel in channels {
-                assert!(state.is_desired(*kind, channel) && !state.is_held(*kind, channel));
+                assert!(state.is_desired(*kind, channel) && !state.is_fully_held(*kind, channel));
             }
         }
         for (addr, subs) in &diff.to_unsubscribe_by_address {
@@ -1479,7 +1575,193 @@ mod tests {
             by_address: state.by_address.clone(),
             held: state.held.clone(),
             out_of_sync: state.out_of_sync.clone(),
+            primaries: state.primaries.clone(),
         }
+    }
+
+    fn keyspace(i: u64) -> PubSubChannelOrPattern {
+        format!("__keyspace@0__:app{i}:*").into_bytes()
+    }
+
+    fn addrs(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn test_node_local_pattern_needs_every_primary() {
+        let mut state = SubscriptionState::new(CLUSTER_SUBSCRIPTION_KINDS, HashMap::new());
+        state.add_desired(Pattern, HashSet::from([keyspace(1), ch(1)]));
+        state.add_current(ADDRS[0], Pattern, &keyspace(1));
+        state.add_current(ADDRS[0], Pattern, &ch(1));
+        // Before the primaries are known, any holder counts
+        assert!(state.out_of_sync.is_empty());
+
+        assert!(state.set_primaries(ADDRS.iter().map(|a| a.to_string()).collect()));
+        assert!(!state.set_primaries(ADDRS.iter().rev().map(|a| a.to_string()).collect()));
+        // The keyspace pattern is missing from two primaries; the ordinary one is fine on one node
+        assert_eq!(
+            state.out_of_sync,
+            HashMap::from([(Pattern, HashSet::from([keyspace(1)]))])
+        );
+        assert_eq!(
+            state.diff().to_subscribe,
+            HashMap::from([(Pattern, HashSet::from([keyspace(1)]))])
+        );
+        assert!(!state.channels_synced(Pattern, &HashSet::from([keyspace(1)])));
+        assert_matches_full_recompute(&state, 0);
+
+        state.add_current(ADDRS[1], Pattern, &keyspace(1));
+        state.add_current(ADDRS[2], Pattern, &keyspace(1));
+        assert!(state.out_of_sync.is_empty());
+        assert!(state.channels_synced(Pattern, &HashSet::from([keyspace(1)])));
+        assert_matches_full_recompute(&state, 1);
+
+        // An unsubscribe is done only once no node holds the pattern
+        state.remove_desired(Pattern, Some(HashSet::from([keyspace(1)])));
+        state.remove_current(ADDRS[0], Pattern, &keyspace(1));
+        state.remove_current(ADDRS[1], Pattern, &keyspace(1));
+        assert!(!state.channels_synced(Pattern, &HashSet::from([keyspace(1)])));
+        assert_eq!(
+            state.diff().to_unsubscribe_by_address,
+            HashMap::from([(
+                ADDRS[2].to_string(),
+                HashMap::from([(Pattern, HashSet::from([keyspace(1)]))])
+            )])
+        );
+        state.remove_current(ADDRS[2], Pattern, &keyspace(1));
+        assert!(state.channels_synced(Pattern, &HashSet::from([keyspace(1)])));
+        assert_matches_full_recompute(&state, 2);
+    }
+
+    #[test]
+    fn test_node_local_state_matches_full_recompute() {
+        let mut state = SubscriptionState::new(CLUSTER_SUBSCRIPTION_KINDS, HashMap::new());
+        let mut rng = StdRng::seed_from_u64(11);
+        for step in 1..=3000 {
+            let addr = ADDRS[rng.gen_range(0..3)];
+            let pattern = if rng.gen_range(0..2) == 0 {
+                keyspace(rng.gen_range(0..10))
+            } else {
+                ch(rng.gen_range(0..10))
+            };
+            match rng.gen_range(0..6) {
+                0 => state.add_desired(Pattern, HashSet::from([pattern])),
+                1 => state.remove_desired(Pattern, Some(HashSet::from([pattern]))),
+                2 | 3 => state.add_current(addr, Pattern, &pattern),
+                4 => state.remove_current(addr, Pattern, &pattern),
+                _ => {
+                    let primaries = ADDRS
+                        .iter()
+                        .filter(|_| rng.gen_range(0..3) > 0)
+                        .map(|a| a.to_string())
+                        .collect();
+                    state.set_primaries(primaries);
+                }
+            }
+            assert_matches_full_recompute(&state, step);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_node_local_unsubscribe_confirmation_is_per_address() {
+        let sync = synchronizer();
+        sync.state
+            .write()
+            .unwrap()
+            .set_primaries(ADDRS.iter().map(|a| a.to_string()).collect());
+        for addr in ADDRS {
+            sync.add_current_subscriptions(
+                HashSet::from([keyspace(1), ch(1)]),
+                Pattern,
+                addr.to_string(),
+            );
+        }
+
+        sync.remove_current_subscriptions(
+            HashSet::from([keyspace(1), ch(1)]),
+            Pattern,
+            ADDRS[0].to_string(),
+        );
+
+        let state = sync.state.read().unwrap();
+        // An ordinary pattern is cleared everywhere, a keyspace pattern only where confirmed
+        assert!(!state.is_held(Pattern, &ch(1)));
+        assert_eq!(
+            state.holders(Pattern, &keyspace(1)),
+            [ADDRS[1].to_string(), ADDRS[2].to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_topology_change_moves_node_local_patterns_to_current_primaries() {
+        const REPLICA: &str = "node-d:6379";
+        const ADDED: &str = "node-e:6379";
+        let sync = synchronizer();
+        let all_nodes = addrs(&[ADDRS[0], ADDRS[1], ADDRS[2], REPLICA]);
+        // Every slot belongs to node-a, so the ordinary pattern stays put
+        let slot_primary = |_| Some(Arc::new(ADDRS[0].to_string()));
+        sync.apply_topology(all_nodes.clone(), addrs(&ADDRS), slot_primary);
+
+        sync.add_desired_subscriptions(HashSet::from([keyspace(1), ch(1)]), Pattern);
+        assert_eq!(
+            sync.state.read().unwrap().diff().to_subscribe,
+            HashMap::from([(Pattern, HashSet::from([keyspace(1), ch(1)]))])
+        );
+        for addr in ADDRS {
+            sync.add_current_subscriptions(HashSet::from([keyspace(1)]), Pattern, addr.to_string());
+        }
+        sync.add_current_subscriptions(HashSet::from([ch(1)]), Pattern, ADDRS[0].to_string());
+        assert!(sync.state.read().unwrap().out_of_sync.is_empty());
+
+        // Same topology: nothing to do
+        sync.apply_topology(all_nodes.clone(), addrs(&ADDRS), slot_primary);
+        assert!(sync.state.read().unwrap().out_of_sync.is_empty());
+        assert!(sync.pending_unsubscribes.read().unwrap().is_empty());
+
+        // Failover: node-c becomes a replica and node-d its primary
+        sync.apply_topology(
+            all_nodes.clone(),
+            addrs(&[ADDRS[0], ADDRS[1], REPLICA]),
+            slot_primary,
+        );
+        {
+            let state = sync.state.read().unwrap();
+            assert_eq!(
+                state.holders(Pattern, &keyspace(1)),
+                [ADDRS[0].to_string(), ADDRS[1].to_string()]
+            );
+            assert_eq!(state.holders(Pattern, &ch(1)), [ADDRS[0].to_string()]);
+            assert_eq!(
+                state.diff().to_subscribe,
+                HashMap::from([(Pattern, HashSet::from([keyspace(1)]))])
+            );
+            assert_matches_full_recompute(&state, 0);
+        }
+        assert_eq!(
+            *sync.pending_unsubscribes.read().unwrap(),
+            HashMap::from([(
+                ADDRS[2].to_string(),
+                HashMap::from([(Pattern, HashSet::from([keyspace(1)]))])
+            )])
+        );
+        sync.pending_unsubscribes.write().unwrap().clear();
+        sync.add_current_subscriptions(HashSet::from([keyspace(1)]), Pattern, REPLICA.to_string());
+        assert!(sync.state.read().unwrap().out_of_sync.is_empty());
+
+        // An added primary needs the pattern too
+        let mut grown = all_nodes.clone();
+        grown.insert(ADDED.to_string());
+        sync.apply_topology(
+            grown,
+            addrs(&[ADDRS[0], ADDRS[1], REPLICA, ADDED]),
+            slot_primary,
+        );
+        let state = sync.state.read().unwrap();
+        assert_eq!(
+            state.diff().to_subscribe,
+            HashMap::from([(Pattern, HashSet::from([keyspace(1)]))])
+        );
+        assert!(sync.pending_unsubscribes.read().unwrap().is_empty());
     }
 
     #[test]

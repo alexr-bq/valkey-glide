@@ -10262,6 +10262,11 @@ func (client *baseClient) SubscribeLazy(ctx context.Context, channels []string) 
 // This command updates the client's internal desired subscription state and waits
 // for server confirmation.
 //
+// Keyspace notifications are published only on the node that owns the key. On a cluster
+// client, a keyspace or keyevent pattern (`__keyspace@...` or `__keyevent@...`) is subscribed
+// on every primary and kept there across topology changes. Other patterns are subscribed on
+// one node.
+//
 // Parameters:
 //
 //	ctx - The context for the operation.
